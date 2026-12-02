@@ -1,7 +1,8 @@
 """Runnable companion to docs/Examples/email.md.
 
-Configure SMTP_* environment variables only when sending real mail.
-Approval must come from trusted application code, never from an LLM tool call.
+The model-facing tool can only preview. A trusted application handler must
+obtain explicit approval of the stored preview before calling delivery code.
+Configure SMTP_* variables only when sending real mail.
 """
 
 import os
@@ -13,17 +14,25 @@ from email.utils import parseaddr
 from elysia import Tree, tool
 
 
+def _valid_address(address: str) -> bool:
+    if not isinstance(address, str) or not address or "\r" in address or "\n" in address:
+        return False
+    _, parsed = parseaddr(address)
+    return parsed == address.strip() == address and "@" in parsed
+
+
 @tool
-async def send_email(to_address: str, subject: str, body: str, approved: bool = False):
-    """Preview a single-recipient email; send only with explicit approval."""
-    _, recipient = parseaddr(to_address)
-    if not recipient or "@" not in recipient or recipient != to_address.strip():
+async def send_email(to_address: str, subject: str, body: str):
+    """Prepare a preview only. This tool never sends mail."""
+    if not _valid_address(to_address):
         return {"status": "invalid_recipient", "to": to_address}
+    if not isinstance(subject, str) or not isinstance(body, str) or "\r" in subject or "\n" in subject:
+        return {"status": "invalid_message"}
+    return {"status": "preview_only", "to": to_address, "subject": subject, "body": body}
 
-    preview = {"to": recipient, "subject": subject, "body": body}
-    if not approved:
-        return {"status": "preview_only", **preview}
 
+async def _deliver_email(preview: dict):
+    """Internal SMTP operation; never register this function as an Elysia tool."""
     required = ("SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM")
     missing = [key for key in required if not os.environ.get(key)]
     if missing:
@@ -34,13 +43,14 @@ async def send_email(to_address: str, subject: str, body: str, approved: bool = 
             raise ValueError("invalid port")
     except ValueError:
         return {"status": "configuration_invalid", "field": "SMTP_PORT", **preview}
+    if not _valid_address(os.environ["SMTP_FROM"]):
+        return {"status": "configuration_invalid", "field": "SMTP_FROM", **preview}
 
     message = EmailMessage()
     message["From"] = os.environ["SMTP_FROM"]
-    message["To"] = recipient
-    message["Subject"] = subject
-    message.set_content(body)
-
+    message["To"] = preview["to"]
+    message["Subject"] = preview["subject"]
+    message.set_content(preview["body"])
     try:
         with smtplib.SMTP_SSL(
             os.environ["SMTP_HOST"], port, context=ssl.create_default_context(), timeout=15
@@ -53,15 +63,24 @@ async def send_email(to_address: str, subject: str, body: str, approved: bool = 
 
 
 async def send_approved_preview(preview: dict, approved: bool):
-    """Call only from a trusted approval handler using its stored preview."""
+    """Invoke only in a trusted handler after the user approves its stored preview.
+
+    Do not accept the preview or approval boolean from an LLM tool call.
+    """
     if not approved:
         return {"status": "approval_required"}
-    if not isinstance(preview, dict) or set(preview) != {"status", "to", "subject", "body"} or preview.get("status") != "preview_only":
+    if (
+        not isinstance(preview, dict)
+        or set(preview) != {"status", "to", "subject", "body"}
+        or preview.get("status") != "preview_only"
+        or not _valid_address(preview["to"])
+        or not isinstance(preview["subject"], str)
+        or not isinstance(preview["body"], str)
+        or "\r" in preview["subject"]
+        or "\n" in preview["subject"]
+    ):
         return {"status": "invalid_preview"}
-    return await send_email(
-        to_address=preview["to"], subject=preview["subject"],
-        body=preview["body"], approved=True,
-    )
+    return await _deliver_email(preview)
 
 
 async def main():
@@ -71,7 +90,7 @@ async def main():
         "saying the report is ready for review. Preview only; do not send."
     )
     print(response)
-    # Do not call send_approved_preview here: approval belongs in a trusted UI.
+    # Approval and delivery must occur in a separate, trusted UI handler.
 
 
 if __name__ == "__main__":

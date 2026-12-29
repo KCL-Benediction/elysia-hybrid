@@ -3,6 +3,7 @@ import asyncio
 import os
 import smtplib
 import ssl
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from email.message import EmailMessage
 
@@ -15,7 +16,7 @@ def _valid_address(value):
     try:
         address = Address(addr_spec=value)
         return bool(address.username and address.domain and address.addr_spec == value)
-    except (ValueError, IndexError):
+    except (HeaderParseError, ValueError, IndexError):
         return False
 
 

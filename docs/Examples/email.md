@@ -1,226 +1,88 @@
 # Sending an Automated Email
 
-This example shows how to create an Elysia tool that prepares an email and, after explicit user approval, sends it using Python's standard-library SMTP client.
-
-!!! warning "Sending email is an external action"
-    Use a test mailbox first. The example defaults to preview-only mode and never sends a message unless `approved=True` is supplied. Do not put passwords in source code or logs.
+Elysia can prepare an email using a custom tool. Trusted application code handles approval and SMTP delivery separately. The model-facing tool has no approval parameter or delivery capability.
 
 ## Setup
 
-Install Elysia following the [setup guide](../setting_up.md), and configure the language model credentials for your provider. For SMTP delivery, set these environment variables in your shell or local `.env` (if your application loads it):
+Install Elysia and configure your models using the [setup guide](../setting_up.md). No SMTP credentials are required to preview a message. For approved delivery, configure these environment variables in your trusted application process (example values only):
 
 ```bash
-SMTP_HOST=smtp.example.com
-SMTP_PORT=465
-SMTP_USERNAME=sender@example.com
-SMTP_PASSWORD=your-app-password
-SMTP_FROM=sender@example.com
+export SMTP_HOST=smtp.example.com
+export SMTP_PORT=465
+export SMTP_USERNAME=sender@example.com
+export SMTP_FROM=sender@example.com
+# Supply SMTP_PASSWORD securely through your secret manager or shell environment.
 ```
 
-Replace the example values with your mail provider's settings. Use an application-specific credential where supported, and never commit real credentials. The SMTP server must support TLS on the configured port.
+The example uses implicit TLS (SMTP_SSL), typically port 465, not STARTTLS on port 587. Use a test mailbox and never commit real credentials.
 
-## Create the tool
+## Run the preview example
 
-An Elysia tool is an async Python function decorated with `@tool`. The model can propose the recipient, subject and body, but sending requires a separate approval flag. For safety, the tool defaults to returning a preview.
+From the repository root:
 
-```python
-import os
-import smtplib
-import ssl
-from email.message import EmailMessage
-from email.utils import parseaddr
-
-from elysia import tool
-
-
-@tool
-async def send_email(to_address: str, subject: str, body: str, approved: bool = False):
-    """Preview an email or send it after the user explicitly approves."""
-    _, parsed_address = parseaddr(to_address)
-    if not parsed_address or "@" not in parsed_address or parsed_address != to_address.strip():
-        return {"status": "invalid_recipient", "to": to_address}
-
-    preview = {"to": parsed_address, "subject": subject, "body": body}
-    if not approved:
-        return {"status": "preview_only", **preview}
-
-    required = ["SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM"]
-    missing = [name for name in required if not os.environ.get(name)]
-    if missing:
-        return {"status": "configuration_missing", "missing": missing, **preview}
-
-    try:
-        port = int(os.environ["SMTP_PORT"])
-    except ValueError:
-        return {"status": "configuration_invalid", "field": "SMTP_PORT", **preview}
-
-    message = EmailMessage()
-    message["From"] = os.environ["SMTP_FROM"]
-    message["To"] = parsed_address
-    message["Subject"] = subject
-    message.set_content(body)
-
-    context = ssl.create_default_context()
-    try:
-        with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], port, context=context) as smtp:
-            smtp.login(os.environ["SMTP_USERNAME"], os.environ["SMTP_PASSWORD"])
-            smtp.send_message(message)
-    except (OSError, smtplib.SMTPException) as exc:
-        return {"status": "send_failed", "error": type(exc).__name__, **preview}
-
-    return {"status": "sent", **preview}
+```bash
+python docs/Examples/email_example.py
 ```
 
-## Run with Elysia
-
-Register the tool with your Elysia tree and keep the first call in preview mode:
+The [companion script](email_example.py) is the canonical implementation. It registers the preview-only tool using the standard Elysia API:
 
 ```python
 from elysia import Tree
+from email_example import send_email
 
-elysia = Tree(tools=[send_email])
-
-response = await elysia.async_run(
-    "Draft an email to teammate@example.com with subject 'Project update' and say that the report is ready for review. Preview it only; do not send it."
-)
+tree = Tree()
+tree.add_tool(send_email)
+response, objects = tree('Draft an email to teammate@example.com with subject Project update saying the report is ready for review.')
 print(response)
+print(objects)
 ```
 
-A preview can look like:
+For the imports above, run from `docs/Examples` with Elysia installed. A tool result can contain the following preview:
 
 ```python
 {
-    "status": "preview_only",
-    "to": "teammate@example.com",
-    "subject": "Project update",
-    "body": "The report is ready for review.",
+    'status': 'preview_only',
+    'to': 'teammate@example.com',
+    'subject': 'Project update',
+    'body': 'The report is ready for review.',
 }
 ```
 
 ## Complete the approval flow
 
-After the user approves the exact preview, trusted application code should make the sending call. Keep and validate the complete preview instead of accepting replacement fields during approval:
+Store the structured preview returned by the tool in trusted application state, display its recipient, subject and body, and obtain explicit approval for that exact message. Do not infer approval from model text or accept replacement message fields from an approval request. Call the undecorated `send_approved_preview` helper only from your trusted approval handler:
 
 ```python
-async def send_approved_preview(preview: dict, approved: bool):
-    if not approved:
-        return {"status": "approval_required", **preview}
+from email_example import send_approved_preview
 
-    required_fields = {"status", "to", "subject", "body"}
-    if set(preview) != required_fields or preview.get("status") != "preview_only":
-        return {"status": "invalid_preview"}
-
-    return await send_email(
-        to_address=preview["to"],
-        subject=preview["subject"],
-        body=preview["body"],
-        approved=True,
-    )
-
-
-approved_preview = {
-    "status": "preview_only",
-    "to": "teammate@example.com",
-    "subject": "Project update",
-    "body": "The report is ready for review.",
-}
-
-result = await send_approved_preview(approved_preview, approved=True)
-print(result)
+async def on_approval(stored_preview, user_confirmed):
+    return await send_approved_preview(stored_preview, approved=user_confirmed)
 ```
 
-If SMTP accepts the message, the result has status `sent`.
+The application is responsible for authenticating the approver and binding the confirmation to the stored preview. The helper validates structure and fields, but cannot authenticate a human or detect a valid-looking substitution on its own. Never register this helper or the SMTP delivery function as an Elysia tool. The runnable example does not send real mail.
 
-## Test safely without sending mail
+## Test without sending mail
 
-The most useful tests mock the SMTP client so the example can exercise both delivery and failure behavior without contacting a real server:
+From the repository root:
 
-```python
-import pytest
-from unittest.mock import MagicMock, patch
-
-
-@pytest.fixture
-def smtp_env(monkeypatch):
-    values = {
-        "SMTP_HOST": "smtp.example.com",
-        "SMTP_PORT": "465",
-        "SMTP_USERNAME": "sender@example.com",
-        "SMTP_PASSWORD": "test-password",
-        "SMTP_FROM": "sender@example.com",
-    }
-    for key, value in values.items():
-        monkeypatch.setenv(key, value)
-
-
-@pytest.mark.asyncio
-async def test_preview_does_not_connect_to_smtp():
-    with patch("smtplib.SMTP_SSL") as smtp_ssl:
-        result = await send_email(
-            "teammate@example.com", "Project update", "Ready for review."
-        )
-
-    assert result["status"] == "preview_only"
-    smtp_ssl.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_approved_preview_sends(smtp_env):
-    smtp = MagicMock()
-    smtp_ssl = MagicMock()
-    smtp_ssl.return_value.__enter__.return_value = smtp
-
-    preview = {
-        "status": "preview_only",
-        "to": "teammate@example.com",
-        "subject": "Project update",
-        "body": "Ready for review.",
-    }
-
-    with patch("smtplib.SMTP_SSL", smtp_ssl):
-        result = await send_approved_preview(preview, approved=True)
-
-    assert result["status"] == "sent"
-    smtp.login.assert_called_once_with("sender@example.com", "test-password")
-    smtp.send_message.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_smtp_failure_is_reported(smtp_env):
-    smtp_ssl = MagicMock()
-    smtp_ssl.return_value.__enter__.side_effect = smtplib.SMTPException("test failure")
-
-    with patch("smtplib.SMTP_SSL", smtp_ssl):
-        result = await send_email(
-            "teammate@example.com", "Test", "Failure path", approved=True
-        )
-
-    assert result["status"] == "send_failed"
-    assert result["error"] == "SMTPException"
+```bash
+python -m pytest tests/test_email_example.py -q
 ```
 
-Also test the validation paths directly: invalid recipients should return `invalid_recipient`, missing environment settings should return `configuration_missing`, a non-integer port should return `configuration_invalid`, and a changed preview should return `invalid_preview`.
+The regression tests use a mocked SMTP client and cover preview safety, approval, invalid fields, configuration and delivery failures.
 
 ## Troubleshooting
 
-- **`invalid_recipient`**: Pass a single plain email address such as `name@example.com`.
-- **`invalid_preview`**: Pass the exact stored preview returned before approval; do not add, remove, or replace fields.
-- **`approval_required`**: The application has not recorded explicit user approval yet.
-- **`configuration_missing`**: Set every required `SMTP_*` environment variable before an approved send.
-- **`configuration_invalid`**: Make sure `SMTP_PORT` is an integer such as `465`.
-- **`send_failed`**: Check the SMTP host, port, credentials, TLS support, and provider policy.
-- **`preview_only`**: Expected behavior when approval has not been provided.
-- **`sent`**: The SMTP server accepted the message for delivery; check the recipient mailbox to verify receipt.
+- `preview_only`: normal preview result; no SMTP connection was made.
+- `invalid_recipient`: supply one plain email address.
+- `invalid_subject`: remove carriage returns and newlines.
+- `approval_required`: explicit trusted confirmation is absent.
+- `invalid_preview`: the stored preview is malformed or contains invalid fields.
+- `configuration_missing`: set the reported SMTP variables.
+- `configuration_invalid`: check the port (1–65535) and sender address.
+- `send_failed`: check server availability, TLS support and authentication. Do not blindly retry an ambiguous delivery failure.
+- `sent`: SMTP accepted the message; this does not guarantee inbox delivery.
 
 ## Production considerations
 
-Before using this pattern in production:
-
-- restrict recipients with an allowlist or application-level authorization;
-- rate-limit sends and add idempotency protection;
-- keep credentials in a secret manager rather than source code;
-- preserve the exact user-approved recipient, subject, and body between preview and send;
-- prefer your provider's production authentication method, such as OAuth or a managed relay; and
-- record useful audit metadata without logging credentials or sensitive message content.
-
-The important boundary is that Elysia may help **prepare** the message, while trusted application code owns final approval and delivery. Avoid bulk or unsolicited sending.
+Authenticate and authorize the approver, restrict recipients, protect credentials, bind approval to an immutable stored preview, prevent duplicate sends, rate-limit delivery and keep audit metadata without logging message content or credentials. Prefer provider-supported production authentication such as OAuth or a managed relay. This example demonstrates the boundary between model preparation and trusted delivery; it is not a production mail service.

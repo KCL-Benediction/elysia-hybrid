@@ -1,79 +1,84 @@
-"""Runnable companion to docs/Examples/email.md.
-
-Configure SMTP_* environment variables only when sending real mail.
-Approval must come from trusted application code, never from an LLM tool call.
-"""
-
+"""Runnable email preview example; SMTP delivery is not a model tool."""
+import asyncio
 import os
 import smtplib
 import ssl
+from email.headerregistry import Address
 from email.message import EmailMessage
-from email.utils import parseaddr
 
 from elysia import Tree, tool
 
 
+def build_preview(to_address: str, subject: str, body: str):
+    try:
+        recipient = to_address.strip()
+        address = Address(addr_spec=recipient)
+        if not address.username or not address.domain or address.addr_spec != recipient:
+            raise ValueError('Expected a single plain address')
+    except (ValueError, TypeError):
+        return {'status': 'invalid_recipient'}
+    if '\r' in subject or '\n' in subject:
+        return {'status': 'invalid_subject'}
+    return {'status': 'preview_only', 'to': recipient, 'subject': subject, 'body': body}
+
+
 @tool
-async def send_email(to_address: str, subject: str, body: str, approved: bool = False):
-    """Preview a single-recipient email; send only with explicit approval."""
-    _, recipient = parseaddr(to_address)
-    if not recipient or "@" not in recipient or recipient != to_address.strip():
-        return {"status": "invalid_recipient", "to": to_address}
+async def send_email(to_address: str, subject: str, body: str):
+    """Prepare a single-recipient email preview. This tool cannot send mail."""
+    return build_preview(to_address, subject, body)
 
-    preview = {"to": recipient, "subject": subject, "body": body}
-    if not approved:
-        return {"status": "preview_only", **preview}
 
-    required = ("SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM")
+def _deliver(preview):
+    required = ('SMTP_HOST', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_PASSWORD', 'SMTP_FROM')
     missing = [key for key in required if not os.environ.get(key)]
     if missing:
-        return {"status": "configuration_missing", "missing": missing, **preview}
+        return {**preview, 'status': 'configuration_missing', 'missing': missing}
     try:
-        port = int(os.environ["SMTP_PORT"])
+        port = int(os.environ['SMTP_PORT'])
         if not 1 <= port <= 65535:
-            raise ValueError("invalid port")
+            raise ValueError('invalid port')
     except ValueError:
-        return {"status": "configuration_invalid", "field": "SMTP_PORT", **preview}
-
-    message = EmailMessage()
-    message["From"] = os.environ["SMTP_FROM"]
-    message["To"] = recipient
-    message["Subject"] = subject
-    message.set_content(body)
-
+        return {**preview, 'status': 'configuration_invalid', 'field': 'SMTP_PORT'}
     try:
-        with smtplib.SMTP_SSL(
-            os.environ["SMTP_HOST"], port, context=ssl.create_default_context(), timeout=15
-        ) as smtp:
-            smtp.login(os.environ["SMTP_USERNAME"], os.environ["SMTP_PASSWORD"])
+        message = EmailMessage()
+        message['From'] = Address(addr_spec=os.environ['SMTP_FROM'])
+        message['To'] = preview['to']
+        message['Subject'] = preview['subject']
+        message.set_content(preview['body'])
+    except (ValueError, TypeError):
+        return {**preview, 'status': 'configuration_invalid', 'field': 'message_headers'}
+    try:
+        with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], port, context=ssl.create_default_context(), timeout=15) as smtp:
+            smtp.login(os.environ['SMTP_USERNAME'], os.environ['SMTP_PASSWORD'])
             smtp.send_message(message)
     except (OSError, smtplib.SMTPException) as exc:
-        return {"status": "send_failed", "error": type(exc).__name__, **preview}
-    return {"status": "sent", **preview}
+        return {**preview, 'status': 'send_failed', 'error': type(exc).__name__}
+    return {**preview, 'status': 'sent'}
 
 
 async def send_approved_preview(preview: dict, approved: bool):
-    """Call only from a trusted approval handler using its stored preview."""
-    if not approved:
-        return {"status": "approval_required"}
-    if not isinstance(preview, dict) or set(preview) != {"status", "to", "subject", "body"} or preview.get("status") != "preview_only":
-        return {"status": "invalid_preview"}
-    return await send_email(
-        to_address=preview["to"], subject=preview["subject"],
-        body=preview["body"], approved=True,
-    )
+    """Trusted caller must supply its stored, user-approved preview, never model approval."""
+    if approved is not True:
+        return {'status': 'approval_required'}
+    if not isinstance(preview, dict) or set(preview) != {'status', 'to', 'subject', 'body'}:
+        return {'status': 'invalid_preview'}
+    if not all(isinstance(value, str) for value in preview.values()):
+        return {'status': 'invalid_preview'}
+    validated = build_preview(preview['to'], preview['subject'], preview['body'])
+    if validated.get('status') != 'preview_only' or validated != preview:
+        return {'status': 'invalid_preview'}
+    return await asyncio.to_thread(_deliver, validated)
 
 
-async def main():
-    tree = Tree(tools=[send_email])
-    response = await tree.async_run(
-        "Draft an email to teammate@example.com with subject 'Project update' "
-        "saying the report is ready for review. Preview only; do not send."
-    )
+def main():
+    tree = Tree()
+    tree.add_tool(send_email)
+    response, objects = tree('Draft an email to teammate@example.com with subject Project update saying the report is ready for review. Preview only.')
     print(response)
-    # Do not call send_approved_preview here: approval belongs in a trusted UI.
+    print(objects)
+    # The application must store and display the exact preview before approval.
+    # Never register send_approved_preview as a tool.
 
 
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+if __name__ == '__main__':
+    main()
